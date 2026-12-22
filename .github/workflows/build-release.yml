@@ -158,9 +158,10 @@ jobs:
       - name: Set up rust toolchain
         run: |
           set -eux
-          rustup target add "${{ matrix.target }}"
           if [ "${{ matrix.riscv }}" = "true" ]; then
             rustup toolchain install nightly-2026-09-23 --profile minimal --component rust-src
+          else
+            rustup target add "${{ matrix.target }}"
           fi
 
       - name: Build ksuinit
@@ -347,9 +348,10 @@ jobs:
       - name: Set up rust toolchain
         run: |
           set -eux
-          rustup target add "${{ matrix.target }}"
           if [ "${{ matrix.riscv }}" = "true" ]; then
             rustup toolchain install nightly-2026-09-23 --profile minimal --component rust-src
+          else
+            rustup target add "${{ matrix.target }}"
           fi
 
       - name: Build ksud
