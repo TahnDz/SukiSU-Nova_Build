@@ -19,6 +19,10 @@ concurrency:
 
 env:
   UPSTREAM_REPO: SukiSU-Nova/SukiSU-Nova
+  # Signing identity of THIS build's keystore (nova-release.jks): the kernel
+  # crowns only an APK whose v2 signing certificate matches these values.
+  KSU_EXPECTED_SIZE: "0x374"
+  KSU_EXPECTED_HASH: 6c1b283d121d34c3a4b7e76eb395bc928720e36f5794054f4bb663059ec63d9d
 
 jobs:
 
@@ -107,10 +111,14 @@ jobs:
           docker run --rm --privileged -v "$PWD:/src" -w /src \
             -e KMI="$KMI" \
             -e KSU_VERSION="${{ needs.determine-version.outputs.version_code }}" \
+            -e KSU_EXPECTED_SIZE="${{ env.KSU_EXPECTED_SIZE }}" \
+            -e KSU_EXPECTED_HASH="${{ env.KSU_EXPECTED_HASH }}" \
             "$IMAGE" bash -exc '
               cd kernel
               make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
                 KSU_VERSION="$KSU_VERSION" KSU_BUILD_REF=release \
+                KSU_EXPECTED_SIZE="$KSU_EXPECTED_SIZE" \
+                KSU_EXPECTED_HASH="$KSU_EXPECTED_HASH" \
                 -j"$(nproc)"
               mkdir -p /src/out
               cp kernelsu.ko "/src/out/${KMI}_kernelsu.ko"
@@ -473,13 +481,23 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      - name: Write signing key
+        if: secrets.KEYSTORE_FILE_B64 != ''
+        env:
+          KEYSTORE_FILE_B64: ${{ secrets.KEYSTORE_FILE_B64 }}
+        run: |
+          set -eux
+          echo "$KEYSTORE_FILE_B64" | base64 -d > key.jks
+          {
+            echo KEYSTORE_PASSWORD='${{ secrets.KEYSTORE_PASSWORD }}'
+            echo KEY_ALIAS='${{ secrets.KEY_ALIAS }}'
+            echo KEY_PASSWORD='${{ secrets.KEY_PASSWORD }}'
+            echo KEYSTORE_FILE='key.jks'
+          } > gradle.properties
+          test -s key.jks
+
       - name: Build APK
         working-directory: manager
-        env:
-          KEYSTORE_FILE: ${{ secrets.KEYSTORE_FILE }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -eux
           ./gradlew --no-daemon --build-cache -Dorg.gradle.parallel=true assembleRelease
