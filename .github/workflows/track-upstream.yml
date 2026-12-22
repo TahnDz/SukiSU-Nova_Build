@@ -1,0 +1,73 @@
+name: Track Upstream
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: track-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream head
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          UP_SHA=$(gh api repos/SukiSU-Nova/SukiSU-Nova/commits/main --jq .sha)
+          CUR_SHA=$(cat .upstream-ref 2>/dev/null || echo "")
+          echo "upstream: $UP_SHA / tracked: ${CUR_SHA:-none}"
+          {
+            echo "sha=$UP_SHA"
+            if [ "$UP_SHA" = "$CUR_SHA" ]; then
+              echo "changed=false"
+            else
+              echo "changed=true"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Sync upstream tree
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -eu
+          SHA="${{ steps.check.outputs.sha }}"
+          git remote add upstream https://github.com/SukiSU-Nova/SukiSU-Nova.git
+          git fetch upstream main --tags --force
+
+          # Files upstream removed (renames come through as D+A via --no-renames).
+          # Own control files (.github, .upstream-*) are never touched.
+          git diff --name-status --no-renames HEAD "$SHA" \
+            | awk -F'\t' '$1=="D"{print $2}' \
+            | grep -v '^\.github/' | grep -v '^\.upstream' \
+            | while IFS= read -r f; do git rm -q -- "$f"; done
+
+          # Everything upstream added or changed.
+          git diff --name-status --no-renames HEAD "$SHA" \
+            | awk -F'\t' '$1!="D"{print $2}' \
+            | grep -v '^\.github/' \
+            | while IFS= read -r f; do git checkout "$SHA" -- "$f"; done
+
+          printf '%s\n' "$SHA" > .upstream-ref
+          COUNT=$(git rev-list --count "$SHA")
+          echo $((30000 + COUNT + 996)) > .upstream-version-code
+
+          git add -A
+          git -c user.name="nova-bot" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "sync: upstream ${SHA}"
+          git push origin HEAD:main

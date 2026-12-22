@@ -1,0 +1,544 @@
+name: Build & Release
+
+on:
+  push:
+    paths: [".upstream-ref"]
+  workflow_dispatch:
+    inputs:
+      delete_previous:
+        description: "Delete previous auto-* releases before publishing"
+        required: false
+        default: "false"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: SukiSU-Nova/SukiSU-Nova
+
+jobs:
+
+  # ------------------------------------------------------------------
+  # Read tracked upstream SHA + precomputed version code
+  # ------------------------------------------------------------------
+  determine-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      upstream_sha: ${{ steps.meta.outputs.upstream_sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      version_name: ${{ steps.name.outputs.version_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read tracked upstream ref
+        id: meta
+        run: |
+          set -eu
+          UP_SHA=$(cat .upstream-ref)
+          test -n "$UP_SHA" || { echo "::error::.upstream-ref is empty"; exit 1; }
+          {
+            echo "upstream_sha=$UP_SHA"
+            echo "short_sha=${UP_SHA::7}"
+            echo "version_code=$(cat .upstream-version-code)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve version name
+        id: name
+        run: |
+          set -eu
+          git clone --filter=blob:none --no-checkout \
+            "https://github.com/${{ env.UPSTREAM_REPO }}.git" /tmp/up
+          cd /tmp/up
+          git checkout --detach "${{ steps.meta.outputs.upstream_sha }}" \
+            || git checkout --detach origin/main
+          VN=$(git describe --tags --always --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)
+          case "$VN" in
+            v[0-9]*) ;;
+            *) VN=dev ;;
+          esac
+          echo "version_name=$VN" >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # Kernel modules (9 KMIs) via the ddk-min images
+  # ------------------------------------------------------------------
+  build-lkm:
+    name: LKM ${{ matrix.kmi }}
+    needs: determine-version
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18-kg5
+          - android17-6.18-kg6
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout upstream tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.determine-version.outputs.upstream_sha }}
+          fetch-depth: 1
+
+      - name: Build kernelsu.ko
+        run: |
+          set -eux
+          KMI="${{ matrix.kmi }}"
+          case "$KMI" in
+            android17-6.18-*) REL=20261202 ;;
+            *)                REL=20260828 ;;
+          esac
+          IMAGE="ghcr.io/ylarod/ddk-min:${KMI}-${REL}"
+          docker pull "$IMAGE"
+          docker run --rm --privileged -v "$PWD:/src" -w /src \
+            -e KMI="$KMI" \
+            -e KSU_VERSION="${{ needs.determine-version.outputs.version_code }}" \
+            "$IMAGE" bash -exc '
+              cd kernel
+              make CONFIG_KSU=m CONFIG_KPM=y CC=clang \
+                KSU_VERSION="$KSU_VERSION" KSU_BUILD_REF=release \
+                -j"$(nproc)"
+              mkdir -p /src/out
+              cp kernelsu.ko "/src/out/${KMI}_kernelsu.ko"
+            '
+
+      - name: Upload LKM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/*_kernelsu.ko
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # ksuinit (4 targets)
+  # ------------------------------------------------------------------
+  build-ksuinit:
+    name: ksuinit (${{ matrix.abi }})
+    needs: determine-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-linux-android,   api: 26, abi: aarch64 }
+          - { target: armv7-linux-androideabi, api: 26, abi: arm }
+          - { target: x86_64-linux-android,    api: 26, abi: x86_64 }
+          - { target: riscv64-linux-android,   api: 35, abi: riscv64, riscv: true }
+    continue-on-error: ${{ matrix.riscv == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout upstream tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.determine-version.outputs.upstream_sha }}
+          fetch-depth: 1
+
+      - name: Resolve NDK path
+        run: |
+          set -eu
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            echo "ANDROID_NDK_HOME=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up rust toolchain
+        run: |
+          set -eux
+          rustup target add "${{ matrix.target }}"
+          if [ "${{ matrix.riscv }}" = "true" ]; then
+            rustup toolchain install nightly-2026-09-23 --profile minimal --component rust-src
+          fi
+
+      - name: Build ksuinit
+        run: |
+          set -eux
+          source .github/scripts/setup-rust-build.sh "${{ matrix.target }}" "${{ matrix.api }}"
+          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-${{ matrix.abi }}-android.a"
+          test -f "$BUILTINS"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS"
+          if [ "${{ matrix.riscv }}" = "true" ]; then
+            cargo +nightly-2026-09-23 build --config .github/riscv64-cargo.toml \
+              -Z build-std=std,panic_abort --package ksuinit \
+              --target="${{ matrix.target }}" --release
+          else
+            cargo build --package ksuinit \
+              --target="${{ matrix.target }}" --release
+          fi
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/ksuinit" out/ksuinit
+
+      - name: Upload ksuinit artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksuinit-${{ matrix.abi }}
+          path: out/ksuinit
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # BuiltZygisk payloads (optional: release still ships if this fails)
+  # ------------------------------------------------------------------
+  build-builtzygisk:
+    name: BuiltZygisk
+    needs: determine-version
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout upstream tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.determine-version.outputs.upstream_sha }}
+          fetch-depth: 1
+
+      - name: Update submodules
+        run: |
+          set -eux
+          git submodule update --init --remote external/BuiltZygisk
+          cd external/BuiltZygisk
+          git submodule update --init
+
+      - name: Set up toolchain
+        run: |
+          set -eux
+          rustup toolchain install nightly --profile minimal --component rust-src
+          cargo install cargo-ndk --locked
+
+      - name: Build BuiltZygisk
+        working-directory: external/BuiltZygisk
+        run: |
+          set -eux
+          ./gradlew --no-daemon zipRelease -Dorg.gradle.jvmargs=-Xmx2048m
+
+      - name: Organize artifacts
+        working-directory: external/BuiltZygisk
+        run: |
+          set -eux
+          zip="$(find module/build/outputs/release -type f -name 'NyaZygisk-v*-release.zip' | head -n 1)"
+          test -n "$zip"
+          mkdir -p extracted
+          unzip -qo "$zip" -d extracted
+
+          out="${GITHUB_WORKSPACE}/builtzygisk"
+          mkdir -p "$out"
+          for arch in aarch64 arm x86_64 riscv64; do
+            mkdir -p "$out/$arch"
+            cp module/src/sepolicy.rule "$out/$arch/zygisk-sepolicy.rule"
+            cp extracted/module.prop "$out/$arch/zygisk-module.prop"
+          done
+
+          copy() {
+            [ -f "extracted/$1" ] || return 0
+            cp "extracted/$1" "$out/$2/$3"
+          }
+          copy bin/arm64-v8a/zygiskd               aarch64 zygiskd
+          copy lib/arm64-v8a/libzygisk_ptrace.so   aarch64 zygisk-ptrace
+          copy lib/arm64-v8a/libzygisk.so          aarch64 libzygisk.so
+          copy lib/armeabi-v7a/libzygisk.so        aarch64 libzygisk32.so
+          copy bin/armeabi-v7a/zygiskd             arm zygiskd
+          copy lib/armeabi-v7a/libzygisk_ptrace.so arm zygisk-ptrace
+          copy lib/armeabi-v7a/libzygisk.so        arm libzygisk.so
+          copy bin/x86_64/zygiskd                  x86_64 zygiskd
+          copy lib/x86_64/libzygisk_ptrace.so      x86_64 zygisk-ptrace
+          copy lib/x86_64/libzygisk.so             x86_64 libzygisk.so
+          copy lib/x86/libzygisk.so                x86_64 libzygisk32.so
+          copy bin/riscv64/zygiskd                 riscv64 zygiskd
+          copy lib/riscv64/libzygisk_ptrace.so     riscv64 zygisk-ptrace
+          copy lib/riscv64/libzygisk.so            riscv64 libzygisk.so
+
+          for arch in aarch64 arm x86_64 riscv64; do
+            test -f "$out/$arch/zygiskd"
+          done
+
+      - name: Upload zygisk payload (aarch64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: builtzygisk-aarch64
+          path: builtzygisk/aarch64/*
+          if-no-files-found: error
+
+      - name: Upload zygisk payload (arm)
+        uses: actions/upload-artifact@v4
+        with:
+          name: builtzygisk-arm
+          path: builtzygisk/arm/*
+          if-no-files-found: error
+
+      - name: Upload zygisk payload (x86_64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: builtzygisk-x86_64
+          path: builtzygisk/x86_64/*
+          if-no-files-found: error
+
+      - name: Upload zygisk payload (riscv64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: builtzygisk-riscv64
+          path: builtzygisk/riscv64/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # ksud (4 targets, embeds LKM + ksuinit + zygisk payloads)
+  # ------------------------------------------------------------------
+  build-ksud:
+    name: ksud (${{ matrix.abi }})
+    needs: [determine-version, build-lkm, build-ksuinit, build-builtzygisk]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-linux-android,   api: 26, abi: aarch64 }
+          - { target: x86_64-linux-android,    api: 26, abi: x86_64 }
+          - { target: armv7-linux-androideabi, api: 26, abi: arm }
+          - { target: riscv64-linux-android,   api: 35, abi: riscv64, riscv: true }
+    continue-on-error: ${{ matrix.riscv == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout upstream tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.determine-version.outputs.upstream_sha }}
+          fetch-depth: 1
+
+      - name: Resolve NDK path
+        run: |
+          set -eu
+          if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+            echo "ANDROID_NDK_HOME=$(ls -d /usr/local/lib/android/sdk/ndk/* | sort -V | tail -1)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "{lkm-*,ksuinit-*,builtzygisk-*}"
+          path: artifacts
+
+      - name: Stage embedded payloads
+        run: |
+          set -eux
+          for t in aarch64 arm x86_64 riscv64; do
+            mkdir -p "userspace/ksud/bin/$t"
+          done
+          cp artifacts/lkm-*/*_kernelsu.ko userspace/ksud/bin/aarch64/ 2>/dev/null || true
+          for t in aarch64 arm x86_64 riscv64; do
+            [ -d "artifacts/ksuinit-$t" ] && cp "artifacts/ksuinit-$t/ksuinit" "userspace/ksud/bin/$t/" || true
+            [ -d "artifacts/builtzygisk-$t" ] && cp "artifacts/builtzygisk-$t"/* "userspace/ksud/bin/$t/" || true
+          done
+          ls -lR userspace/ksud/bin
+
+      - name: Set up rust toolchain
+        run: |
+          set -eux
+          rustup target add "${{ matrix.target }}"
+          if [ "${{ matrix.riscv }}" = "true" ]; then
+            rustup toolchain install nightly-2026-09-23 --profile minimal --component rust-src
+          fi
+
+      - name: Build ksud
+        run: |
+          set -eux
+          source .github/scripts/setup-rust-build.sh "${{ matrix.target }}" "${{ matrix.api }}"
+          if [ "${{ matrix.riscv }}" = "true" ]; then
+            cargo +nightly-2026-09-23 build --config .github/riscv64-cargo.toml \
+              -Z build-std=std,panic_abort \
+              --target "${{ matrix.target }}" --release \
+              --manifest-path ./userspace/ksud/Cargo.toml
+          else
+            cargo build --target "${{ matrix.target }}" --release \
+              --manifest-path ./userspace/ksud/Cargo.toml
+          fi
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/ksud" out/ksud
+
+      - name: Upload ksud artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksud-${{ matrix.abi }}
+          path: out/ksud
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # Manager APK (embeds ksud, replicates upstream release identity)
+  # ------------------------------------------------------------------
+  build-manager:
+    name: Manager APK
+    needs: [determine-version, build-ksud]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout upstream tree
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.determine-version.outputs.upstream_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download ksud artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "ksud-{aarch64,arm,x86_64}"
+          path: ksud
+
+      - name: Randomize identity + inject ksud
+        working-directory: manager
+        run: |
+          set -eux
+          rand_alpha() {
+            openssl rand -base64 48 | tr -dc 'a-z' | cut -c1-"$1"
+          }
+          KSUD_LIB="lib$(rand_alpha 10).so"
+          CORE_LIB="$(rand_alpha 11)"
+          APP_CLASS="$(rand_alpha 11)"
+          PRELOAD_CLASS="$(rand_alpha 11)"
+          MAIN_CLASS="$(rand_alpha 11)"
+          WEBUI_CLASS="$(rand_alpha 11)"
+          DOWNLOAD_CLASS="$(rand_alpha 11)"
+          MAGICA_CLASS="$(rand_alpha 11)"
+
+          find app/src/main -type f \
+            \( -name '*.kt' -o -name '*.java' -o -name '*.xml' \
+               -o -name '*.cc' -o -name 'CMakeLists.txt' \) \
+            -exec sed -i \
+              -e "s/\"libksud\.so\"/\"$KSUD_LIB\"/g" \
+              -e "s/project(\"kernelsu\")/project(\"$CORE_LIB\")/" \
+              -e "s/add_library(kernelsu/add_library($CORE_LIB/" \
+              -e "s/target_include_directories(kernelsu /target_include_directories($CORE_LIB /" \
+              -e "s/target_link_libraries(kernelsu /target_link_libraries($CORE_LIB /" \
+              -e "s/loadLibrary(\"kernelsu\")/loadLibrary(\"$CORE_LIB\")/g" \
+              -e "/^[[:space:]]*[*\/]/!s/KernelSUApplication/${APP_CLASS}Application/g" \
+              -e "/^[[:space:]]*[*\/]/!s/AppZygotePreload/${PRELOAD_CLASS}Preload/g" \
+              -e "/^[[:space:]]*[*\/]/!s/MainActivity/${MAIN_CLASS}Activity/g" \
+              -e "/^[[:space:]]*[*\/]/!s/MainActivityViewModel/${MAIN_CLASS}ViewModel/g" \
+              -e "/^[[:space:]]*[*\/]/!s/MainActivityUiState/${MAIN_CLASS}UiState/g" \
+              -e "/^[[:space:]]*[*\/]/!s/WebUIActivity/${WEBUI_CLASS}Activity/g" \
+              -e "/^[[:space:]]*[*\/]/!s/DownloadService/${DOWNLOAD_CLASS}Service/g" \
+              -e "/^[[:space:]]*[*\/]/!s/MagicaService/${MAGICA_CLASS}Service/g" \
+              {} +
+
+          find app/src/main -depth -type f -name 'KernelSUApplication.kt' \
+            -execdir mv {} "${APP_CLASS}Application.kt" \;
+          find app/src/main -depth -type f -name 'AppZygotePreload.java' \
+            -execdir mv {} "${PRELOAD_CLASS}Preload.java" \;
+          find app/src/main -depth -type f -name 'MainActivity.kt' \
+            -execdir mv {} "${MAIN_CLASS}Activity.kt" \;
+          find app/src/main -depth -type f -name 'MainActivityUiState.kt' \
+            -execdir mv {} "${MAIN_CLASS}UiState.kt" \;
+          find app/src/main -depth -type f -name 'MainActivityViewModel.kt' \
+            -execdir mv {} "${MAIN_CLASS}ViewModel.kt" \;
+          find app/src/main -depth -type f -name 'WebUIActivity.kt' \
+            -execdir mv {} "${WEBUI_CLASS}Activity.kt" \;
+          find app/src/main -depth -type f -name 'DownloadService.kt' \
+            -execdir mv {} "${DOWNLOAD_CLASS}Service.kt" \;
+          find app/src/main -depth -type f -name 'MagicaService.java' \
+            -execdir mv {} "${MAGICA_CLASS}Service.java" \;
+
+          echo "Packaged identity: $KSUD_LIB, lib$CORE_LIB.so, ${APP_CLASS}Application, ${PRELOAD_CLASS}Preload"
+
+          cp -f "$GITHUB_WORKSPACE/ksud/ksud-aarch64/ksud" \
+            "app/src/main/jniLibs/arm64-v8a/$KSUD_LIB"
+          cp -f "$GITHUB_WORKSPACE/ksud/ksud-arm/ksud" \
+            "app/src/main/jniLibs/armeabi-v7a/$KSUD_LIB"
+          cp -f "$GITHUB_WORKSPACE/ksud/ksud-x86_64/ksud" \
+            "app/src/main/jniLibs/x86_64/$KSUD_LIB"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Build APK
+        working-directory: manager
+        env:
+          KEYSTORE_FILE: ${{ secrets.KEYSTORE_FILE }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -eux
+          ./gradlew --no-daemon --build-cache -Dorg.gradle.parallel=true assembleRelease
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: manager-apk
+          path: manager/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # Assemble + publish the GitHub release
+  # ------------------------------------------------------------------
+  release:
+    name: Publish release
+    needs: [determine-version, build-lkm, build-ksuinit, build-builtzygisk, build-ksud, build-manager]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: art
+
+      - name: Collect release files
+        run: |
+          set -eux
+          VN="${{ needs.determine-version.outputs.version_name }}"
+          VC="${{ needs.determine-version.outputs.version_code }}"
+          SS="${{ needs.determine-version.outputs.short_sha }}"
+          mkdir -p rel
+          cp art/lkm-*/*_kernelsu.ko rel/
+          for t in aarch64 arm x86_64 riscv64; do
+            f="art/ksud-$t/ksud"
+            [ -f "$f" ] && cp "$f" "rel/ksud-$t"
+          done
+          apk="$(find art/manager-apk -name '*.apk' | head -n 1)"
+          test -n "$apk"
+          cp "$apk" "rel/SukiSU_Nova_${VN}_${VC}-${SS}-release.apk"
+          ls -l rel
+
+      - name: Delete previous auto releases
+        if: github.event_name == 'workflow_dispatch' && inputs.delete_previous == 'true'
+        run: |
+          set -eux
+          gh release list --limit 200 --json tagName \
+            --jq '.[] | select(.tagName | startswith("auto-")) | .tagName' \
+            | while IFS= read -r t; do
+                gh release delete "$t" --yes --cleanup-tag || true
+              done
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: auto-${{ needs.determine-version.outputs.short_sha }}
+          name: "SukiSU Nova ${{ needs.determine-version.outputs.version_name }} (auto ${{ needs.determine-version.outputs.short_sha }})"
+          body: |
+            Automatic build from [${{ env.UPSTREAM_REPO }}@${{ needs.determine-version.outputs.upstream_sha }}](https://github.com/${{ env.UPSTREAM_REPO }}/commit/${{ needs.determine-version.outputs.upstream_sha }})
+
+            - versionCode: ${{ needs.determine-version.outputs.version_code }}
+            - versionName: ${{ needs.determine-version.outputs.version_name }}
+            - LKM: 9 KMI variants (android12-5.10 → android17-6.18)
+            - ksud: aarch64 / arm / x86_64 / riscv64
+            - BuiltZygisk payloads embedded when available
+          files: rel/*
+          make_latest: true
