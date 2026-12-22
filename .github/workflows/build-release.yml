@@ -198,6 +198,10 @@ jobs:
     continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      # zygiskd's gradle task drives cargo with -Z flags: force the nightly
+      # toolchain installed below.
+      RUSTUP_TOOLCHAIN: nightly
     steps:
       - name: Checkout upstream tree
         uses: actions/checkout@v4
