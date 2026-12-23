@@ -505,7 +505,14 @@ jobs:
         working-directory: manager
         run: |
           set -eux
-          ./gradlew --no-daemon --build-cache -Dorg.gradle.parallel=true assembleRelease
+          for i in 1 2 3; do
+            if ./gradlew --no-daemon --build-cache -Dorg.gradle.parallel=true assembleRelease; then
+              break
+            fi
+            echo "::warning::gradle attempt $i failed"
+            [ "$i" = 3 ] && exit 1
+            sleep 20
+          done
 
       - name: Verify APK v2 certificate matches the kernel's expected identity
         run: |
