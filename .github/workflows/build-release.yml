@@ -482,6 +482,7 @@ jobs:
           java-version: 21
 
       - name: Write signing key
+        working-directory: manager
         env:
           KEYSTORE_FILE_B64: ${{ secrets.KEYSTORE_FILE_B64 }}
           KEYSTORE_PASSWORD_SECRET: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -504,6 +505,55 @@ jobs:
         run: |
           set -eux
           ./gradlew --no-daemon --build-cache -Dorg.gradle.parallel=true assembleRelease
+
+      - name: Verify APK v2 certificate matches the kernel's expected identity
+        run: |
+          set -eux
+          python3 - <<'PYEOF'
+          import struct, hashlib, os, glob, sys
+
+          expected_size = int(os.environ["KSU_EXPECTED_SIZE"], 0)
+          expected_hash = os.environ["KSU_EXPECTED_HASH"].lower()
+
+          apk = glob.glob("manager/app/build/outputs/apk/release/*.apk")[0]
+          data = open(apk, "rb").read()
+          eocd = data.rfind(b"PK\x05\x06")
+          cd_size = struct.unpack("<I", data[eocd+12:eocd+16])[0]
+          cd_off  = struct.unpack("<I", data[eocd+16:eocd+20])[0]
+          footer  = struct.unpack("<Q", data[cd_off-24:cd_off-16])[0]
+          block_start = cd_off - 8 - footer
+          pairs_end = cd_off - 24
+
+          cert = None
+          pos = block_start + 8
+          while pos + 12 <= pairs_end:
+              plen = struct.unpack("<Q", data[pos:pos+8])[0]
+              pid  = struct.unpack("<I", data[pos+8:pos+12])[0]
+              body = data[pos+12:pos+8+plen]
+              if pid == 0x7109871a:
+                  def rd4(b, p): return struct.unpack("<I", b[p:p+4])[0]
+                  def seq(b, p):
+                      n = rd4(b, p)
+                      return b[p+4:p+4+n], p+4+n
+                  signers, p = seq(body, 0)
+                  signer, p = seq(signers, 0)
+                  signed_data, sp = seq(signer, p)
+                  digests, sp = seq(signed_data, sp)
+                  certs, sp = seq(signed_data, sp)
+                  cert, _ = seq(certs, 0)
+                  break
+              pos += 8 + plen
+
+          if cert is None:
+              print("::error::no v2 signing block in APK"); sys.exit(1)
+          size = len(cert)
+          digest = hashlib.sha256(cert).hexdigest()
+          print(f"APK v2 cert size: {size} (0x{size:x}), sha256: {digest}")
+          if size != expected_size or digest != expected_hash:
+              print(f"::error::v2 cert mismatch! expected size {expected_size} hash {expected_hash}")
+              sys.exit(1)
+          print("v2 certificate matches the kernel's expected identity")
+          PYEOF
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
