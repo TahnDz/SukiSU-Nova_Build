@@ -546,7 +546,7 @@ jobs:
                   signers, p = seq(body, 0)
                   signer, p = seq(signers, 0)
                   signed_data, sp = seq(signer, 0)
-                  digests, sp = seq(signed_data, sp)
+                  digests, sp = seq(signed_data, 0)
                   certs, sp = seq(signed_data, sp)
                   cert, _ = seq(certs, 0)
                   break
